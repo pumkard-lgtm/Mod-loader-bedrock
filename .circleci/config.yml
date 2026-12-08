@@ -1,7 +1,38 @@
 version: 2.1
 
-jobs:
-  build-apk:
+# Layout of the GitHub repo this config lives in:
+#   BedrockModLoader-source.zip   (the project, unzipped by the build job)
+#   .circleci/config.yml          (this file)
+#
+# Releases: push a tag like v1.0.0. CircleCI builds, validates, waits for a manual
+# approval, then publishes the APK to a GitHub Release and records a deploy marker.
+# Rollback: run this pipeline with run-rollback=true and the parameters below.
+
+parameters:
+  run-rollback:
+    type: boolean
+    default: false
+  component_name:
+    type: string
+    default: "bedrock-modloader-android"
+  environment_name:
+    type: string
+    default: "production"
+  namespace:
+    type: string
+    default: ""
+  current_version:
+    type: string
+    default: ""
+  target_version:
+    type: string
+    default: ""
+  rollback_reason:
+    type: string
+    default: ""
+
+executors:
+  android:
     docker:
       - image: cimg/openjdk:21.0
     resource_class: large
@@ -9,8 +40,14 @@ jobs:
       ANDROID_HOME: /home/circleci/android-sdk
       ANDROID_SDK_ROOT: /home/circleci/android-sdk
       GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g
+  light:
+    docker:
+      - image: cimg/base:stable
+    resource_class: small
+
+commands:
+  prepare-source:
     steps:
-      - checkout
       - run:
           name: Unzip source and fetch native dependencies
           command: |
@@ -20,6 +57,25 @@ jobs:
             rm -rf app/src/main/cpp/preloader app/src/main/cpp/libHttpClient
             git clone --depth 1 https://github.com/LiteLDev/preloader-android app/src/main/cpp/preloader
             git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/microsoft/libHttpClient app/src/main/cpp/libHttpClient
+
+  deploy-marker:
+    description: Record a deploy marker with CircleCI's release CLI.
+    parameters:
+      status:
+        type: string
+    steps:
+      - run:
+          name: Deploy marker << parameters.status >>
+          command: |
+            circleci run release update "$RELEASE_NAME" --status=<< parameters.status >>
+          when: always
+
+jobs:
+  build-apk:
+    executor: android
+    steps:
+      - checkout
+      - prepare-source
       - run:
           working_directory: LeviLauncher-Android-1.7.2
           name: Install Android SDK, NDK and CMake
@@ -43,7 +99,7 @@ jobs:
           working_directory: LeviLauncher-Android-1.7.2
           name: CI-only Firebase placeholder (package name must match applicationId)
           command: |
-            cat > app/google-services.json <<'JSON'
+            cat > app/google-services.json \<<'JSON'
             {
               "project_info": {"project_number": "000000000000", "project_id": "ci-placeholder", "storage_bucket": "ci-placeholder.appspot.com"},
               "client": [{
@@ -65,11 +121,164 @@ jobs:
             chmod +x ./gradlew
             echo "curseforge.api_key=" >> local.properties
             ./gradlew assembleDebug --stacktrace
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
+          name: Verify APK (package id, version vs tag, arm64 libs, signature)
+          command: |
+            set -euo pipefail
+            BT="$ANDROID_HOME/build-tools/35.0.0"
+            APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+            BADGING=$("$BT/aapt2" dump badging "$APK")
+            PKG=$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+            VER=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+            echo "package=$PKG versionName=$VER"
+            [ "$PKG" = "app.bedrockmodloader.launcher" ] || { echo "Unexpected package id: $PKG"; exit 1; }
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/.*\.so" || { echo "No arm64-v8a native libraries in APK"; exit 1; }
+            "$BT/apksigner" verify "$APK"
+            if [ -n "${CIRCLE_TAG:-}" ]; then
+              [ "$VER" = "${CIRCLE_TAG#v}" ] || { echo "versionName '$VER' does not match tag '$CIRCLE_TAG'"; exit 1; }
+            fi
+            mkdir -p /tmp/release
+            cp "$APK" "/tmp/release/BedrockModLoader-${CIRCLE_TAG:-dev-${CIRCLE_SHA1:0:7}}.apk"
       - store_artifacts:
-          path: LeviLauncher-Android-1.7.2/app/build/outputs/apk/debug
+          path: /tmp/release
           destination: apk
+      - persist_to_workspace:
+          root: /tmp
+          paths:
+            - release
+
+  validate-release:
+    executor: light
+    steps:
+      - checkout
+      - run:
+          name: Tag format
+          command: |
+            echo "$CIRCLE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Tag '$CIRCLE_TAG' must look like v1.2.3"; exit 1; }
+      - run:
+          name: Release content (changelog and news JSON)
+          command: |
+            set -euo pipefail
+            unzip -q BedrockModLoader-source.zip
+            python3 LeviLauncher-Android-1.7.2/scripts/validate_release_content.py LeviLauncher-Android-1.7.2
+
+  deploy:
+    executor: light
+    environment:
+      RELEASE_NAME: bedrock-modloader-release
+    steps:
+      - checkout
+      - attach_workspace:
+          at: /tmp
+      - run:
+          name: Plan release (deploy marker)
+          command: |
+            circleci run release plan "$RELEASE_NAME" \
+              --environment-name=<< pipeline.parameters.environment_name >> \
+              --component-name=<< pipeline.parameters.component_name >> \
+              --target-version="${CIRCLE_TAG#v}"
+      - deploy-marker:
+          status: running
+      - run:
+          name: Publish GitHub Release
+          command: |
+            set -euo pipefail
+            : "${GITHUB_TOKEN:?Set GITHUB_TOKEN (contents: write) in the 'release' context}"
+            REPO="$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME"
+            APK=$(ls /tmp/release/*.apk | head -n1)
+            BODY=$(jq -n --arg tag "$CIRCLE_TAG" '{tag_name:$tag, name:$tag, generate_release_notes:true, make_latest:"true"}')
+            RELEASE=$(curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/releases" -d "$BODY")
+            UPLOAD_URL=$(echo "$RELEASE" | jq -r '.upload_url' | sed 's/{.*}//')
+            curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary @"$APK" "$UPLOAD_URL?name=$(basename "$APK")" > /dev/null
+            echo "Published $CIRCLE_TAG"
+      - run:
+          name: Deploy marker SUCCESS
+          command: circleci run release update "$RELEASE_NAME" --status=SUCCESS
+      - run:
+          name: Deploy marker FAILED
+          command: circleci run release update "$RELEASE_NAME" --status=FAILED
+          when: on_fail
+
+  rollback:
+    executor: light
+    environment:
+      RELEASE_NAME: bedrock-modloader-rollback
+    steps:
+      - run:
+          name: Check parameters
+          command: |
+            [ -n "<< pipeline.parameters.target_version >>" ] || { echo "target_version is required"; exit 1; }
+            [ -n "<< pipeline.parameters.current_version >>" ] || { echo "current_version is required"; exit 1; }
+      - run:
+          name: Plan rollback (deploy marker)
+          command: |
+            circleci run release plan "$RELEASE_NAME" \
+              --environment-name=<< pipeline.parameters.environment_name >> \
+              --component-name=<< pipeline.parameters.component_name >> \
+              --target-version="<< pipeline.parameters.target_version >>"
+      - deploy-marker:
+          status: running
+      - run:
+          name: Make the target release the latest again
+          command: |
+            set -euo pipefail
+            : "${GITHUB_TOKEN:?Set GITHUB_TOKEN (contents: write) in the 'release' context}"
+            REPO="$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME"
+            API="https://api.github.com/repos/$REPO/releases"
+            H1="Authorization: Bearer $GITHUB_TOKEN"; H2="Accept: application/vnd.github+json"
+            TARGET=$(curl -fsS -H "$H1" -H "$H2" "$API/tags/v<< pipeline.parameters.target_version >>" | jq -r '.id')
+            CURRENT=$(curl -fsS -H "$H1" -H "$H2" "$API/tags/v<< pipeline.parameters.current_version >>" | jq -r '.id')
+            curl -fsS -X PATCH -H "$H1" -H "$H2" "$API/$CURRENT" -d '{"prerelease":true,"make_latest":"false"}' > /dev/null
+            curl -fsS -X PATCH -H "$H1" -H "$H2" "$API/$TARGET" -d '{"prerelease":false,"make_latest":"true"}' > /dev/null
+            echo "Rolled back v<< pipeline.parameters.current_version >> -> v<< pipeline.parameters.target_version >>. Reason: << pipeline.parameters.rollback_reason >>"
+      - run:
+          name: Deploy marker SUCCESS
+          command: circleci run release update "$RELEASE_NAME" --status=SUCCESS
+      - run:
+          name: Deploy marker FAILED
+          command: circleci run release update "$RELEASE_NAME" --status=FAILED
+          when: on_fail
 
 workflows:
-  build:
+  build-and-release:
+    when:
+      not: << pipeline.parameters.run-rollback >>
     jobs:
-      - build-apk
+      - build-apk:
+          filters:
+            tags:
+              only: /.*/
+      - validate-release:
+          filters:
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
+            branches:
+              ignore: /.*/
+      - hold-for-approval:
+          type: approval
+          requires: [build-apk, validate-release]
+          filters:
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
+            branches:
+              ignore: /.*/
+      - deploy:
+          context: release
+          requires: [hold-for-approval]
+          filters:
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
+            branches:
+              ignore: /.*/
+
+  rollback:
+    when: << pipeline.parameters.run-rollback >>
+    jobs:
+      - hold-for-rollback-approval:
+          type: approval
+      - rollback:
+          context: release
+          requires: [hold-for-rollback-approval]
