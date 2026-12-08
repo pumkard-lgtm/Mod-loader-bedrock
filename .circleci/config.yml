@@ -116,6 +116,16 @@ jobs:
             JSON
       - run:
           working_directory: LeviLauncher-Android-1.7.2
+          name: Build native libraries with xmake
+          command: |
+            set -euo pipefail
+            NDK_PATH="$ANDROID_HOME/ndk/28.2.13676358"
+            xmake f -p android -a arm64-v8a --ndk="$NDK_PATH" -y
+            xmake build
+            mkdir -p app/src/main/jniLibs/arm64-v8a
+            find build -name "*.so" -exec cp {} app/src/main/jniLibs/arm64-v8a/ \;
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
           name: Build debug APK
           command: |
             chmod +x ./gradlew
