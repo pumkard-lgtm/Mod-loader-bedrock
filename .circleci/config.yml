@@ -133,7 +133,8 @@ jobs:
             VER=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
             echo "package=$PKG versionName=$VER"
             [ "$PKG" = "app.bedrockmodloader.launcher" ] || { echo "Unexpected package id: $PKG"; exit 1; }
-            unzip -l "$APK" | grep -q "lib/arm64-v8a/.*\.so" || { echo "No arm64-v8a native libraries in APK"; exit 1; }
+            unzip -Z1 "$APK" > /tmp/apk-files.txt
+            grep -q "^lib/arm64-v8a/.*\.so$" /tmp/apk-files.txt || { echo "No arm64-v8a native libraries in APK"; exit 1; }
             "$BT/apksigner" verify "$APK"
             if [ -n "${CIRCLE_TAG:-}" ]; then
               [ "$VER" = "${CIRCLE_TAG#v}" ] || { echo "versionName '$VER' does not match tag '$CIRCLE_TAG'"; exit 1; }
