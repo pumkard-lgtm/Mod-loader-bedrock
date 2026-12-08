@@ -1,0 +1,75 @@
+version: 2.1
+
+jobs:
+  build-apk:
+    docker:
+      - image: cimg/openjdk:21.0
+    resource_class: large
+    environment:
+      ANDROID_HOME: /home/circleci/android-sdk
+      ANDROID_SDK_ROOT: /home/circleci/android-sdk
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g
+    steps:
+      - checkout
+      - run:
+          name: Unzip source and fetch native dependencies
+          command: |
+            set -euo pipefail
+            unzip -q BedrockModLoader-source.zip
+            cd LeviLauncher-Android-1.7.2
+            rm -rf app/src/main/cpp/preloader app/src/main/cpp/libHttpClient
+            git clone --depth 1 https://github.com/LiteLDev/preloader-android app/src/main/cpp/preloader
+            git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/microsoft/libHttpClient app/src/main/cpp/libHttpClient
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
+          name: Install Android SDK, NDK and CMake
+          command: |
+            set -euo pipefail
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline
+            mv /tmp/cmdline/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
+          name: Install xmake
+          command: |
+            set -euo pipefail
+            curl -fsSL https://xmake.io/shget.text | bash -s v2.9.9
+            echo 'source ~/.xmake/profile' >> "$BASH_ENV"
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
+          name: CI-only Firebase placeholder (package name must match applicationId)
+          command: |
+            cat > app/google-services.json <<'JSON'
+            {
+              "project_info": {"project_number": "000000000000", "project_id": "ci-placeholder", "storage_bucket": "ci-placeholder.appspot.com"},
+              "client": [{
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": {"package_name": "app.bedrockmodloader.launcher"}
+                },
+                "oauth_client": [],
+                "api_key": [{"current_key": "ci-placeholder-key"}],
+                "services": {"appinvite_service": {"other_platform_oauth_client": []}}
+              }],
+              "configuration_version": "1"
+            }
+            JSON
+      - run:
+          working_directory: LeviLauncher-Android-1.7.2
+          name: Build debug APK
+          command: |
+            chmod +x ./gradlew
+            echo "curseforge.api_key=" >> local.properties
+            ./gradlew assembleDebug --stacktrace
+      - store_artifacts:
+          path: LeviLauncher-Android-1.7.2/app/build/outputs/apk/debug
+          destination: apk
+
+workflows:
+  build:
+    jobs:
+      - build-apk
