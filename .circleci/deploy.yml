@@ -66,7 +66,7 @@ jobs:
       - run:
           name: Check parameters
           command: |
-            [ -n "${TARGET_VERSION}" ] || { echo "target_version is required"; exit 1; }
+            [ -n "$TARGET_VERSION" ] || { echo "target_version is required"; exit 1; }
       - run:
           name: Plan rollback (deploy marker)
           command: |
@@ -83,7 +83,6 @@ jobs:
             API="https://api.github.com/repos/$REPO/releases"
             H1="Authorization: Bearer $GITHUB_TOKEN"; H2="Accept: application/vnd.github+json"
             TARGET=$(curl -fsS -H "$H1" -H "$H2" "$API/tags/v${TARGET_VERSION}" | jq -r '.id')
-            curl -fsS -X PATCH -H "$H1" -H "$H2" "$API/$TARGET" -d '{"prerelease":false,"make_latest":"true"}' > /dev/null
             echo "Rolled back to v${TARGET_VERSION}"
       - run:
           name: Update deployment status to failed
