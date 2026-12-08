@@ -1,0 +1,83 @@
+version: 2.1
+
+executors:
+  light:
+    docker:
+      - image: cimg/base:stable
+    resource_class: small
+
+jobs:
+  deploy-rollback:
+    executor: light
+    environment:
+      RELEASE_NAME: bedrock-modloader-release
+      COMPONENT_NAME: "<< pipeline.deploy.component_name >>"
+      ENVIRONMENT_NAME: "<< pipeline.deploy.environment_name >>"
+      TARGET_VERSION: "<< pipeline.deploy.target_version >>"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: /tmp
+      - run:
+          name: Plan rollback
+          command: |
+            circleci run release plan deploy-rollback \
+              --environment-name=${ENVIRONMENT_NAME} \
+              --component-name=${COMPONENT_NAME} \
+              --target-version=${TARGET_VERSION} \
+              --rollback
+      - run:
+          name: Perform rollback - Publish GitHub Release for target version
+          command: |
+            set -euo pipefail
+            : "${GITHUB_TOKEN:?Set GITHUB_TOKEN (contents: write) in the 'release' context}"
+            REPO="$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME"
+            APK=$(ls /tmp/release/*.apk | head -n1)
+            BODY=$(jq -n --arg tag "v${TARGET_VERSION}" '{tag_name:$tag, name:$tag, generate_release_notes:true, make_latest:"true"}')
+            RELEASE=$(curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/releases" -d "$BODY")
+            UPLOAD_URL=$(echo "$RELEASE" | jq -r '.upload_url' | sed 's/{.*}//')
+            curl -fsS -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary @"$APK" "$UPLOAD_URL?name=$(basename "$APK")" > /dev/null
+            echo "Rolled back to v${TARGET_VERSION}"
+      - run:
+          name: Update deployment status to failed
+          command: circleci run release update deploy-rollback --status=FAILED
+          when: on_fail
+  cancel-deploy-rollback:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - run:
+          name: Update planned release to CANCELED
+          command: |
+            circleci run release update deploy-rollback \
+              --status=CANCELED
+  deploy-rollback-release:
+    type: release
+    plan_name: deploy-rollback
+    validation:
+      enabled: true
+
+
+workflows:
+  rollback:
+    jobs:
+      - deploy-rollback:
+          filters:
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
+            branches:
+              ignore: /.*/
+      - deploy-rollback-release:
+          requires:
+            - deploy-rollback
+          filters:
+            tags:
+              only: /^v\d+\.\d+\.\d+$/
+            branches:
+              ignore: /.*/
+      - cancel-deploy-rollback:
+          requires:
+            - deploy-rollback:
+              - canceled
